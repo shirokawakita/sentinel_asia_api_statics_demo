@@ -73,12 +73,33 @@
             text-align: center;
             padding: 20px;
         }
+        .api-info {
+            text-align: center;
+            color: #666;
+            font-size: 0.9em;
+            margin: -20px 0 24px;
+        }
+        .api-info a { color: #2c3e50; }
+        button {
+            padding: 8px 16px;
+            border-radius: 4px;
+            border: none;
+            background-color: #2c3e50;
+            color: #fff;
+            font-size: 1em;
+            cursor: pointer;
+        }
+        button:hover { background-color: #34495e; }
     </style>
 </head>
 <body>
     <div class="container">
         <h1>Sentinel Asia EOR 統計情報</h1>
-        
+        <div class="api-info">
+            API: <a id="apiLink" href="#" target="_blank" rel="noopener"></a>
+            （<a id="docsLink" href="#" target="_blank" rel="noopener">API ドキュメント</a>）
+        </div>
+
         <div class="filters">
             <select id="countrySelect">
                 <option value="">全地域</option>
@@ -87,6 +108,7 @@
             <input type="date" id="endDate">
             <button onclick="updateStatistics()">更新</button>
         </div>
+        <div id="status"></div>
 
         <div class="stats-grid">
             <div class="stat-card">
@@ -120,21 +142,53 @@
     </div>
 
     <script>
-        const API_BASE = 'https://reder-test-o5k8.onrender.com';
+        // ===== API 設定 =====
+        const API_BASE = 'https://api.sentinel-asia.org';
         let disasterTypeChart, monthlyTrendChart, countryChart;
+        const statusDiv = document.getElementById('status');
 
-        // 国リスト取得
+        // API 情報の表示
+        document.getElementById('apiLink').textContent = API_BASE;
+        document.getElementById('apiLink').href = API_BASE;
+        document.getElementById('docsLink').href = `${API_BASE}/docs`;
+
+        // HTML エスケープ
+        function esc(str) {
+            return String(str ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        // 状態表示（読み込み中・エラー）
+        function showStatus(message, type) {
+            statusDiv.innerHTML = message ? `<div class="${type}">${esc(message)}</div>` : '';
+        }
+
+        // 日付から "YYYY-MM" を取り出す
+        // 新API: occurrence_date は YYYY-MM-DD（旧形式 YYYYMMDD にも対応）
+        function toYearMonth(dateStr) {
+            if (!dateStr) return '不明';
+            const digits = String(dateStr).replace(/[^0-9]/g, '');
+            if (digits.length < 6) return '不明';
+            return `${digits.substring(0, 4)}-${digits.substring(4, 6)}`;
+        }
+
+        // 国リスト取得  GET /get_countries
         async function fetchCountries() {
             try {
                 const res = await fetch(`${API_BASE}/get_countries`);
-                if (!res.ok) throw new Error('国リストの取得に失敗しました');
+                if (!res.ok) throw new Error(`国リストの取得に失敗しました (HTTP ${res.status})`);
                 const countries = await res.json();
+                countries.sort((a, b) => a.name.localeCompare(b.name));
                 const countrySelect = document.getElementById('countrySelect');
-                countries.forEach(c => {
-                    countrySelect.innerHTML += `<option value="${c.iso3}">${c.name} (${c.iso3})</option>`;
-                });
+                countrySelect.innerHTML = '<option value="">全地域</option>' +
+                    countries.map(c => `<option value="${esc(c.iso3)}">${esc(c.name)} (${esc(c.iso3)})</option>`).join('');
             } catch (err) {
                 console.error(err);
+                showStatus(err.message, 'error');
             }
         }
 
@@ -144,27 +198,31 @@
             const startDate = document.getElementById('startDate').value;
             const endDate = document.getElementById('endDate').value;
 
+            showStatus('データを取得中...', 'loading');
             try {
                 const params = new URLSearchParams();
                 if (countryIso3) params.append('countryiso3s', countryIso3);
                 if (startDate) params.append('start_date', startDate.replace(/-/g, ''));
                 if (endDate) params.append('end_date', endDate.replace(/-/g, ''));
 
+                // GET /get_events
                 const res = await fetch(`${API_BASE}/get_events?${params.toString()}`);
-                if (!res.ok) throw new Error('データの取得に失敗しました');
+                if (!res.ok) throw new Error(`データの取得に失敗しました (HTTP ${res.status})`);
                 const events = await res.json();
 
                 updateStatisticsCards(events);
                 updateCharts(events);
+                showStatus(events.length === 0 ? '該当するEOR情報がありません' : '', 'error');
             } catch (err) {
                 console.error(err);
+                showStatus(err.message, 'error');
             }
         }
 
         // 統計カードの更新
         function updateStatisticsCards(events) {
             const disasterTypes = new Set(events.map(e => e.disaster_type)).size;
-            const countries = new Set(events.map(e => e.country)).size;
+            const countries = new Set(events.map(e => e.country_iso3 || e.country)).size;
 
             document.getElementById('totalEvents').textContent = events.length;
             document.getElementById('disasterTypes').textContent = disasterTypes;
@@ -216,7 +274,7 @@
         function updateMonthlyTrendChart(events) {
             const monthlyCount = {};
             events.forEach(event => {
-                const month = event.occurrence_date?.substring(0, 6) || '不明';
+                const month = toYearMonth(event.occurrence_date);
                 monthlyCount[month] = (monthlyCount[month] || 0) + 1;
             });
 
@@ -256,16 +314,19 @@
                 countryCount[country] = (countryCount[country] || 0) + 1;
             });
 
+            // 件数の多い順に並べる
+            const sorted = Object.entries(countryCount).sort((a, b) => b[1] - a[1]);
+
             const ctx = document.getElementById('countryChart').getContext('2d');
             if (countryChart) countryChart.destroy();
 
             countryChart = new Chart(ctx, {
                 type: 'bar',
                 data: {
-                    labels: Object.keys(countryCount),
+                    labels: sorted.map(([country]) => country),
                     datasets: [{
                         label: 'EOR件数',
-                        data: Object.values(countryCount),
+                        data: sorted.map(([, count]) => count),
                         backgroundColor: '#4BC0C0'
                     }]
                 },
